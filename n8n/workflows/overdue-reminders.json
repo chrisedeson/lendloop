@@ -61,7 +61,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Signed string must match convex/lib/hmac.ts:\n//   `${timestamp}.${METHOD}.${path}.${rawBody}`\n// The secret is not here: the next (Crypto) node signs with an n8n credential.\nconst path = '/n8n/overdue-loans';\nconst baseUrl = $('Settings').first().json.convexSiteUrl.replace(/\\/+$/, '');\n\nreturn $input.all().map((item) => {\n  const body = '';\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return {\n    json: {\n      url: baseUrl + path,\n      body,\n      timestamp,\n      stringToSign: `${timestamp}.GET.${path}.${body}`,\n    },\n  };\n});"
+        "jsCode": "// Runs once per batch: first from Settings, then again from \"More to do?\"\n// while Convex says hasMore. A hard stop keeps a bug from looping forever.\nconst MAX_ROUNDS = 40;\nif ($runIndex >= MAX_ROUNDS) {\n  throw new Error(`Stopped after ${MAX_ROUNDS} batches; Convex still reports more overdue loans`);\n}\n\n// Signed string must match convex/lib/hmac.ts:\n//   `${timestamp}.${METHOD}.${path}.${rawBody}`\n// The secret is not here: the next (Crypto) node signs with an n8n credential.\nconst path = '/n8n/overdue-loans';\nconst baseUrl = $('Settings').first().json.convexSiteUrl.replace(/\\/+$/, '');\n\nreturn $input.all().map((item) => {\n  const body = '';\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return {\n    json: {\n      url: baseUrl + path,\n      body,\n      timestamp,\n      stringToSign: `${timestamp}.GET.${path}.${body}`,\n    },\n  };\n});"
       },
       "id": "c0de0000-0000-4000-8000-000000000015",
       "name": "Prepare overdue request",
@@ -130,7 +130,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Convex returns at most 100 loans per call (hasMore says there are more);\n// the next run picks up the rest, since reminded loans drop out of the list.\nconst { asOf, loans } = $input.first().json;\nreturn loans.map((loan) => ({ json: { ...loan, asOf } }));"
+        "jsCode": "// Convex returns at most one batch per call. Each reminder written back\n// moves that loan to tomorrow, so the next call returns the next batch.\nconst { asOf, loans } = $input.first().json;\nreturn loans.map((loan) => ({ json: { ...loan, asOf } }));"
       },
       "id": "c0de0000-0000-4000-8000-000000000018",
       "name": "One item per loan",
@@ -138,7 +138,7 @@
       "typeVersion": 2,
       "position": [
         1100,
-        300
+        200
       ]
     },
     {
@@ -152,7 +152,7 @@
       "typeVersion": 2,
       "position": [
         1320,
-        300
+        200
       ],
       "retryOnFail": true,
       "maxTries": 3,
@@ -168,7 +168,7 @@
       "typeVersion": 2,
       "position": [
         1540,
-        300
+        200
       ]
     },
     {
@@ -185,7 +185,7 @@
       "typeVersion": 2,
       "position": [
         1760,
-        300
+        200
       ],
       "credentials": {
         "crypto": {
@@ -225,11 +225,47 @@
       "typeVersion": 4.2,
       "position": [
         1980,
-        300
+        200
       ],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1f000000-0000-4000-8000-000000000023",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "leftValue": "={{ $json.hasMore }}",
+              "rightValue": ""
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1f000000-0000-4000-8000-000000000024",
+      "name": "More to do?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        460
+      ],
+      "notes": "Runs after the reminder branch above has finished (n8n runs branches top to bottom).",
+      "notesInFlow": true
     }
   ],
   "connections": {
@@ -293,6 +329,22 @@
         [
           {
             "node": "One item per loan",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "More to do?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "More to do?": {
+      "main": [
+        [
+          {
+            "node": "Prepare overdue request",
             "type": "main",
             "index": 0
           }

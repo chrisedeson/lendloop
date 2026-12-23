@@ -5,7 +5,7 @@
   "nodes": [
     {
       "parameters": {},
-      "id": "e7700000-0000-4000-8000-000000000023",
+      "id": "e7700000-0000-4000-8000-000000000025",
       "name": "Error Trigger",
       "type": "n8n-nodes-base.errorTrigger",
       "typeVersion": 1,
@@ -19,7 +19,7 @@
         "assignments": {
           "assignments": [
             {
-              "id": "5e770000-0000-4000-8000-000000000024",
+              "id": "5e770000-0000-4000-8000-000000000026",
               "name": "convexSiteUrl",
               "value": "http://host.docker.internal:3211",
               "type": "string"
@@ -28,7 +28,7 @@
         },
         "options": {}
       },
-      "id": "5e770000-0000-4000-8000-000000000025",
+      "id": "5e770000-0000-4000-8000-000000000027",
       "name": "Settings",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
@@ -41,9 +41,9 @@
     },
     {
       "parameters": {
-        "jsCode": "// Mock alert: a real setup would page someone or post to a channel here.\n// Only names and a trimmed error message leave n8n, never item data.\nconst data = $('Error Trigger').first().json;\nconst execution = data.execution ?? {};\nconst workflowName = data.workflow?.name ?? 'Unknown workflow';\nconst nodeName = execution.lastNodeExecuted ?? (data.trigger ? 'Trigger' : undefined);\nconst message = String(\n  execution.error?.message ?? data.trigger?.error?.message ?? 'Unknown error',\n).slice(0, 300);\n// A failed trigger has no execution id; workflow + minute keeps it unique enough.\nconst executionId = execution.id\n  ? String(execution.id)\n  : `trigger:${data.workflow?.id}:${new Date().toISOString().slice(0, 16)}`;\n\nreturn [{\n  json: {\n    channel: 'mock',\n    alert: `${workflowName} failed at \"${nodeName ?? 'unknown step'}\": ${message}`,\n    report: { executionId, workflowName, nodeName, message },\n  },\n}];"
+        "jsCode": "// Mock alert: a real setup would page someone or post to a channel here.\n// Only names and a trimmed error message leave n8n, never item data.\nconst data = $('Error Trigger').first().json;\nconst execution = data.execution ?? {};\nconst workflowName = String(data.workflow?.name ?? 'Unknown workflow');\nconst nodeName = String(execution.lastNodeExecuted ?? (data.trigger ? 'Trigger' : 'Unknown step'));\nconst message = String(\n  execution.error?.message ?? data.trigger?.error?.message ?? 'Unknown error',\n).slice(0, 300);\n\n// One record per workflow, node and hour: a node that keeps failing does\n// not flood Convex with a record per run.\nconst hour = new Date().toISOString().slice(0, 13);\nconst failureKey = `${data.workflow?.id ?? workflowName}:${nodeName}:${hour}`.slice(0, 300);\n\nreturn [{\n  json: {\n    channel: 'mock',\n    alert: `${workflowName} failed at \"${nodeName}\": ${message}`,\n    report: {\n      failureKey,\n      workflowName,\n      nodeName,\n      ...(execution.id ? { executionId: String(execution.id) } : {}),\n      message,\n    },\n  },\n}];"
       },
-      "id": "c0de0000-0000-4000-8000-000000000026",
+      "id": "c0de0000-0000-4000-8000-000000000028",
       "name": "Alert (mock)",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -56,7 +56,7 @@
       "parameters": {
         "jsCode": "// Signed string must match convex/lib/hmac.ts:\n//   `${timestamp}.${METHOD}.${path}.${rawBody}`\n// The secret is not here: the next (Crypto) node signs with an n8n credential.\nconst path = '/n8n/workflow-failures';\nconst baseUrl = $('Settings').first().json.convexSiteUrl.replace(/\\/+$/, '');\n\nreturn $input.all().map((item) => {\n  const body = JSON.stringify(item.json.report);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return {\n    json: {\n      url: baseUrl + path,\n      body,\n      timestamp,\n      stringToSign: `${timestamp}.POST.${path}.${body}`,\n    },\n  };\n});"
       },
-      "id": "c0de0000-0000-4000-8000-000000000027",
+      "id": "c0de0000-0000-4000-8000-000000000029",
       "name": "Prepare failure report",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -73,7 +73,7 @@
         "dataPropertyName": "signature",
         "encoding": "hex"
       },
-      "id": "c4790000-0000-4000-8000-000000000028",
+      "id": "c4790000-0000-4000-8000-000000000030",
       "name": "Sign failure report",
       "type": "n8n-nodes-base.crypto",
       "typeVersion": 2,
@@ -113,7 +113,7 @@
           "timeout": 10000
         }
       },
-      "id": "4770e000-0000-4000-8000-000000000029",
+      "id": "4770e000-0000-4000-8000-000000000031",
       "name": "Report failure to Convex",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
