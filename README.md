@@ -118,8 +118,24 @@ npm install
    <https://dashboard.clerk.com/apps/setup/convex>) and activate it. Copy the
    **Frontend API URL** it shows, something like
    `https://your-app-12.clerk.accounts.dev`.
-3. From **API keys**, copy the publishable key and the secret key.
-4. Create `.env.local` from the example and paste the two keys:
+3. Open **Configure > Sessions > Customize session token**. The integration
+   has already put `"aud": "convex"` there. Add the three claims LendLoop
+   reads, then save:
+
+   ```json
+   {
+     "aud": "convex",
+     "name": "{{user.full_name}}",
+     "email": "{{user.primary_email_address}}",
+     "email_verified": "{{user.email_verified}}"
+   }
+   ```
+
+   Without them, members show up as "Neighbor" with no email, and nobody
+   gets notifications or reminders.
+
+4. From **API keys**, copy the publishable key and the secret key.
+5. Create `.env.local` from the example and paste the two keys:
 
    ```sh
    cp .env.example .env.local
@@ -130,9 +146,9 @@ npm install
    CLERK_SECRET_KEY=sk_test_...
    ```
 
-The Convex integration puts `email` and `email_verified` in the token Convex
-receives. LendLoop stores a member's email only when `email_verified` is
-true (see [Security](#security-and-data-minimisation)).
+The Convex integration only adds the `aud` claim; the name and email claims
+come from step 3. LendLoop stores a member's email only when `email_verified`
+is true (see [Security](#security-and-data-minimisation)).
 
 ### 3. Convex
 

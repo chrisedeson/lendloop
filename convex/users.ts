@@ -14,8 +14,9 @@ import { vRole } from "./lib/constants";
  * "user" role; nothing the client sends can change that.
  *
  * The email is stored only if the token's `email_verified` claim is true
- * (Clerk's Convex integration includes it). An unverified address could
- * belong to someone else, so we never send notifications to it.
+ * (a custom session-token claim; see README, Local setup, step 2). An
+ * unverified address could belong to someone else, so we never send
+ * notifications to it.
  */
 export const ensureViewer = mutation({
   args: {},
