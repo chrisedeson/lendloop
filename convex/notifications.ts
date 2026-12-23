@@ -56,13 +56,12 @@ export const buildPayload = internalQuery({
  * neither logged nor stored.
  */
 export function describeFailure(error: unknown): string {
-  if (
-    error instanceof Error &&
-    (error.name === "TimeoutError" || error.name === "AbortError")
-  ) {
-    return "n8n timed out";
-  }
-  return "n8n unreachable";
+  // AbortSignal.timeout throws a DOMException, which is not always an
+  // `instanceof Error`, so check the name only.
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError"
+    ? "n8n timed out"
+    : "n8n unreachable";
 }
 
 export const deliver = internalAction({
