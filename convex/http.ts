@@ -58,6 +58,8 @@ const isString = (value: unknown): value is string =>
 const http = httpRouter();
 
 // Overdue-reminder workflow, step 1: which loans need a reminder today?
+// Its only write moves loans whose borrower can't be emailed to tomorrow,
+// which is safe to repeat (see automation.dueReminders).
 http.route({
   path: "/n8n/overdue-loans",
   method: "GET",
@@ -69,8 +71,8 @@ http.route({
     if (body !== "") return json(400, { error: "GET takes no body" });
 
     const asOf = toIsoDate(Date.now());
-    const { loans, hasMore } = await ctx.runQuery(
-      internal.automation.overdueLoans,
+    const { loans, hasMore } = await ctx.runMutation(
+      internal.automation.dueReminders,
       { asOf },
     );
     return json(200, { asOf, loans, hasMore });
@@ -113,20 +115,21 @@ http.route({
     const body = parseObject(rawBody);
     if (
       body === null ||
-      !isString(body.executionId) ||
+      !isString(body.failureKey) ||
       !isString(body.workflowName) ||
       typeof body.message !== "string"
     ) {
       return json(400, {
-        error: "expected executionId, workflowName, message",
+        error: "expected failureKey, workflowName, message",
       });
     }
     const result = await ctx.runMutation(
       internal.automation.recordWorkflowFailure,
       {
-        executionId: body.executionId,
+        failureKey: body.failureKey,
         workflowName: body.workflowName,
         nodeName: isString(body.nodeName) ? body.nodeName : undefined,
+        executionId: isString(body.executionId) ? body.executionId : undefined,
         message: body.message.slice(0, 300),
       },
     );

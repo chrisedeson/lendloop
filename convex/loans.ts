@@ -176,6 +176,8 @@ export const approve = mutation({
     await ctx.db.patch("loans", loanId, {
       status: "approved",
       decidedAt: Date.now(),
+      // First day it counts as overdue (see automation.dueReminders).
+      nextReminderOn: addDays(loan.endDate, 1),
     });
     await queueNotification(
       ctx,

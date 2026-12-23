@@ -71,12 +71,14 @@ const EVENT_LABEL: Record<AutomationKind, string> = {
   notification_failed: "Notification failed",
   notification_skipped: "Notification not sent",
   reminder_sent: "Reminder sent",
+  reminder_skipped: "Reminder not sent",
   workflow_failed: "Workflow failed",
 };
 
 const isProblem = (kind: AutomationKind) =>
   kind === "notification_failed" ||
   kind === "notification_skipped" ||
+  kind === "reminder_skipped" ||
   kind === "workflow_failed";
 
 /** Recent automation activity, e.g. "Reminder sent 2 days ago". */

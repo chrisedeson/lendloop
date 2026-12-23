@@ -35,6 +35,7 @@ export const AUTOMATION_KINDS = [
   "notification_failed",
   "notification_skipped",
   "reminder_sent",
+  "reminder_skipped",
   "workflow_failed",
 ] as const;
 export type AutomationKind = (typeof AUTOMATION_KINDS)[number];

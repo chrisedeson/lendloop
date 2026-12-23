@@ -48,14 +48,16 @@ export default defineSchema({
     status: vLoanStatus,
     decidedAt: v.optional(v.number()),
     returnedAt: v.optional(v.number()),
-    // Set by the reminder write-back, so the overdue query can skip loans
-    // that already got today's reminder.
-    lastRemindedOn: v.optional(v.string()),
+    // The day this loan next needs an overdue reminder. Set on approval to
+    // the day after endDate, then moved to the next day after each reminder
+    // (or skip). The reminder query reads only loans due by today from the
+    // index, so loans already handled today are never scanned.
+    nextReminderOn: v.optional(v.string()),
   })
     .index("by_tool_status", ["toolId", "status"])
     .index("by_borrower", ["borrowerId"])
     .index("by_owner", ["ownerId"])
-    .index("by_status_endDate", ["status", "endDate"]),
+    .index("by_status_nextReminderOn", ["status", "nextReminderOn"]),
 
   // What the automations did, shown on each loan card and on /admin.
   // `idempotencyKey` is unique in practice: writers look it up by index

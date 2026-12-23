@@ -50,11 +50,15 @@ const OVERDUE = "/n8n/overdue-loans";
 const REMINDERS = "/n8n/reminders";
 const FAILURES = "/n8n/workflow-failures";
 
-/** Approved loans that ended two days ago (the UI can't create those). */
+/**
+ * Approved loans that ended two days ago (the UI can't create those). By
+ * default they are due a reminder; pass a later date for ones already
+ * reminded today.
+ */
 async function seedOverdueLoans(
   t: ReturnType<typeof newBackend>,
   count = 1,
-  lastRemindedOn?: string,
+  nextReminderOn = day(-1),
 ) {
   const alice = await signIn(t, "Alice");
   const bob = await signIn(t, "Bob");
@@ -74,7 +78,7 @@ async function seedOverdueLoans(
           startDate: day(-6),
           endDate: day(-2),
           status: "approved",
-          lastRemindedOn,
+          nextReminderOn,
         }),
       );
     }
@@ -122,15 +126,30 @@ describe("Convex HTTP endpoints for n8n", () => {
     ]);
   });
 
-  test("loans already reminded today never crowd out the rest", async () => {
+  test("approving a loan schedules its first reminder", async () => {
+    const t = newBackend();
+    const alice = await signIn(t, "Alice");
+    const bob = await signIn(t, "Bob");
+    const toolId = await alice.as.mutation(api.tools.create, drill);
+    const loanId = await bob.as.mutation(api.loans.request, {
+      toolId,
+      startDate: day(1),
+      endDate: day(3),
+    });
+    await alice.as.mutation(api.loans.approve, { loanId });
+    const loan = await t.run((ctx) => ctx.db.get("loans", loanId));
+    expect(loan?.nextReminderOn).toBe(day(4));
+  });
+
+  test("loans already reminded today are not even read", async () => {
     const t = newBackend();
     // More already-reminded loans than one batch holds...
-    await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 5, day(0));
+    await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 5, day(1));
     // ...and two that still need a reminder.
     const waiting = await t.run(async (ctx) => {
       const loans = await ctx.db.query("loans").take(2);
       for (const loan of loans) {
-        await ctx.db.patch("loans", loan._id, { lastRemindedOn: day(-1) });
+        await ctx.db.patch("loans", loan._id, { nextReminderOn: day(-1) });
       }
       return loans.map((loan) => loan._id);
     });
@@ -140,15 +159,57 @@ describe("Convex HTTP endpoints for n8n", () => {
     expect(
       data.loans.map((loan: { loanId: string }) => loan.loanId).sort(),
     ).toEqual([...waiting].sort());
+    expect(data.hasMore).toBe(false);
   });
 
-  test("returns at most one batch and says when there is more", async () => {
+  test("works through a backlog bigger than one batch", async () => {
     const t = newBackend();
-    await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 1);
-    const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
-    const data = await response.json();
-    expect(data.loans).toHaveLength(OVERDUE_BATCH_SIZE);
-    expect(data.hasMore).toBe(true);
+    const all = await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 3);
+
+    // What the workflow does: fetch, write back each reminder, repeat
+    // while hasMore.
+    const reminded = new Set<string>();
+    let hasMore = true;
+    let rounds = 0;
+    while (hasMore) {
+      rounds++;
+      const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
+      const data = await response.json();
+      expect(data.loans.length).toBeLessThanOrEqual(OVERDUE_BATCH_SIZE);
+      for (const { loanId } of data.loans as { loanId: string }[]) {
+        expect(reminded.has(loanId)).toBe(false);
+        reminded.add(loanId);
+        const body = JSON.stringify({
+          loanId,
+          idempotencyKey: `reminder:${loanId}:${data.asOf}`,
+        });
+        await t.fetch(REMINDERS, await signedInit("POST", REMINDERS, body));
+      }
+      hasMore = data.hasMore;
+    }
+    expect(rounds).toBe(2);
+    expect(reminded.size).toBe(all.length);
+  });
+
+  test("borrowers without a verified email are skipped once and logged", async () => {
+    const t = newBackend();
+    const [loanId] = await seedOverdueLoans(t);
+    await t.run(async (ctx) => {
+      const loan = await ctx.db.get("loans", loanId);
+      await ctx.db.patch("users", loan!.borrowerId, { email: undefined });
+    });
+
+    for (let i = 0; i < 2; i++) {
+      const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
+      expect((await response.json()).loans).toEqual([]);
+    }
+    const [loan, events] = await t.run(async (ctx) => [
+      await ctx.db.get("loans", loanId),
+      await ctx.db.query("automationEvents").collect(),
+    ]);
+    // Moved to tomorrow, so the second call did not read it again.
+    expect(loan?.nextReminderOn).toBe(day(1));
+    expect(events.map((event) => event.kind)).toEqual(["reminder_skipped"]);
   });
 
   test("reminder write-back is idempotent", async () => {
@@ -196,21 +257,32 @@ describe("Convex HTTP endpoints for n8n", () => {
     expect(response.status).toBe(400);
   });
 
-  test("workflow failures from the n8n error workflow are recorded once", async () => {
+  test("repeated workflow failures with one key are recorded once", async () => {
     const t = newBackend();
-    const body = JSON.stringify({
-      executionId: "1234",
-      workflowName: "LendLoop: overdue reminders",
-      nodeName: "Fetch overdue loans",
-      message: "connect ECONNREFUSED",
-    });
-    await t.fetch(FAILURES, await signedInit("POST", FAILURES, body));
-    await t.fetch(FAILURES, await signedInit("POST", FAILURES, body));
+    // The error workflow keys failures by workflow + node + hour.
+    for (const executionId of ["1234", "1235"]) {
+      const body = JSON.stringify({
+        failureKey: "LendLoopRemind01:Fetch overdue loans:2026-01-31T08",
+        workflowName: "LendLoop: overdue reminders",
+        nodeName: "Fetch overdue loans",
+        executionId,
+        message: "connect ECONNREFUSED",
+      });
+      const response = await t.fetch(
+        FAILURES,
+        await signedInit("POST", FAILURES, body),
+      );
+      expect(response.status).toBe(200);
+    }
     const events = await t.run((ctx) =>
       ctx.db.query("automationEvents").collect(),
     );
     expect(events).toHaveLength(1);
-    expect(events[0].kind).toBe("workflow_failed");
+    expect(events[0]).toMatchObject({
+      kind: "workflow_failed",
+      detail:
+        "LendLoop: overdue reminders / Fetch overdue loans: connect ECONNREFUSED (n8n execution 1234)",
+    });
   });
 });
 

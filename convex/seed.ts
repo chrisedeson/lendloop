@@ -79,6 +79,7 @@ export const demo = internalMutation({
       endDate: addDays(today, -2),
       status: "approved",
       decidedAt: Date.now(),
+      nextReminderOn: addDays(today, -1),
     });
     const pending = await ctx.db.insert("loans", {
       toolId: tent,
