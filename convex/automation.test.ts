@@ -169,10 +169,9 @@ describe("request notifications to n8n", () => {
 
   test("sends a signed, minimal payload to the owner and records it", async () => {
     vi.stubEnv("N8N_NOTIFY_WEBHOOK_URL", "https://n8n.test/webhook/lendloop");
-    const fetchMock = vi.fn(
-      async (_url: string, _init: RequestInit) =>
-        new Response("ok", { status: 200 }),
-    );
+    const fetchMock = vi.fn<
+      (url: string, init: RequestInit) => Promise<Response>
+    >(async () => new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const t = newBackend();
