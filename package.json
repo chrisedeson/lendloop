@@ -9,7 +9,8 @@
     "lint": "eslint",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p convex/tsconfig.json"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p convex/tsconfig.json",
+    "format": "prettier --write ."
   },
   "dependencies": {
     "@clerk/nextjs": "^7.15.3",
@@ -27,6 +28,7 @@
     "convex-test": "^0.0.76",
     "eslint": "^10",
     "eslint-config-next": "16.5.3",
+    "prettier": "^3.10.3",
     "tailwindcss": "4.3.3",
     "typescript": "^5",
     "vitest": "^5.1.2"
