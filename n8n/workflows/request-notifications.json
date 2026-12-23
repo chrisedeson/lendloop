@@ -1,0 +1,265 @@
+{
+  "id": "LendLoopNotify01",
+  "name": "LendLoop: request notifications",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "3eb40000-0000-4000-8000-000000000001",
+      "name": "Loan event from Convex",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "5d0c1a52-7f3e-4b8a-9c61-2e4f0b7d9a13"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convex signs `${timestamp}.POST.${path}.${rawBody}`. Rebuild that string\n// from the exact bytes received, not from re-serialised JSON.\n// WEBHOOK_PATH must match the path of N8N_NOTIFY_WEBHOOK_URL in Convex.\nconst WEBHOOK_PATH = '/webhook/lendloop-loan-events';\n\nconst raw = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\nconst headers = $input.first().json.headers;\nconst timestamp = String(headers['x-lendloop-timestamp'] ?? '');\n\nreturn [{\n  json: {\n    rawBody: raw,\n    timestamp,\n    receivedSignature: String(headers['x-lendloop-signature'] ?? '').toLowerCase(),\n    stringToSign: `${timestamp}.POST.${WEBHOOK_PATH}.${raw}`,\n  },\n}];"
+      },
+      "id": "c0de0000-0000-4000-8000-000000000002",
+      "name": "Read raw body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.stringToSign }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "c4790000-0000-4000-8000-000000000003",
+      "name": "Compute expected signature",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "LendLoopCvx2N8n1",
+          "name": "LendLoop: Convex to n8n"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Same rules as convex/lib/hmac.ts: the timestamp must be within 5 minutes\n// and the signature must match, compared in constant time.\nconst MAX_AGE_SECONDS = 300;\nconst { timestamp, receivedSignature, signature: expected, rawBody } = $input.first().json;\n\nconst now = Math.floor(Date.now() / 1000);\nconst fresh = /^\\d+$/.test(timestamp) && Math.abs(now - Number(timestamp)) <= MAX_AGE_SECONDS;\n\nlet diff = expected.length ^ receivedSignature.length;\nfor (let i = 0; i < expected.length; i++) {\n  diff |= expected.charCodeAt(i) ^ (receivedSignature.charCodeAt(i) || 0);\n}\n\nlet event = null;\nlet reason = null;\nif (!fresh) reason = 'stale_or_missing_timestamp';\nelse if (diff !== 0) reason = 'bad_signature';\nelse {\n  try {\n    event = JSON.parse(rawBody);\n  } catch {\n    reason = 'bad_json';\n  }\n}\n\n// The reason stays in the execution log; the caller only gets a 401.\nreturn [{ json: { valid: reason === null, reason, event } }];"
+      },
+      "id": "c0de0000-0000-4000-8000-000000000004",
+      "name": "Check signature and age",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1f000000-0000-4000-8000-000000000005",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              },
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": ""
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1f000000-0000-4000-8000-000000000006",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{ \"error\": \"unauthorized\" }",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "7e590000-0000-4000-8000-000000000007",
+      "name": "Reject (401)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One message per event. Convex retries if it never got our reply, so skip\n// event ids we have already handled (kept in this workflow's static data).\nconst { event } = $input.first().json;\nconst seen = $getWorkflowStaticData('global');\nseen.eventIds ??= {};\n\nconst subjects = {\n  request_created: `${event.otherPartyName} wants to borrow your ${event.toolName}`,\n  request_approved: `Your request for the ${event.toolName} was approved`,\n  request_declined: `Your request for the ${event.toolName} was declined`,\n  request_cancelled: `${event.otherPartyName} cancelled their request for the ${event.toolName}`,\n  loan_returned: `The ${event.toolName} was marked returned`,\n};\n\nreturn [{\n  json: {\n    eventId: event.eventId,\n    duplicate: Boolean(seen.eventIds[event.eventId]),\n    to: event.recipient.email,\n    subject: subjects[event.event] ?? `LendLoop update about the ${event.toolName}`,\n    text: `Hi ${event.recipient.name}, dates: ${event.startDate} to ${event.endDate}.`,\n  },\n}];"
+      },
+      "id": "c0de0000-0000-4000-8000-000000000008",
+      "name": "Compose message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mock channel: a real setup would put an Email/Slack node here. We only\n// \"send\" when this event id is new, then remember it.\nconst message = $input.first().json;\nconst seen = $getWorkflowStaticData('global');\nseen.eventIds ??= {};\n\nif (!message.duplicate) {\n  seen.eventIds[message.eventId] = Date.now();\n  // Keep the list small: forget ids older than 7 days.\n  const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;\n  for (const [id, at] of Object.entries(seen.eventIds)) {\n    if (at < weekAgo) delete seen.eventIds[id];\n  }\n}\n\nreturn [{\n  json: {\n    channel: 'mock',\n    sent: !message.duplicate,\n    duplicate: message.duplicate,\n    to: message.to,\n    subject: message.subject,\n  },\n}];"
+      },
+      "id": "c0de0000-0000-4000-8000-000000000009",
+      "name": "Send notification (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"duplicate\": $json.duplicate } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "7e590000-0000-4000-8000-000000000010",
+      "name": "Accept (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        200
+      ]
+    }
+  ],
+  "connections": {
+    "Loan event from Convex": {
+      "main": [
+        [
+          {
+            "node": "Read raw body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read raw body": {
+      "main": [
+        [
+          {
+            "node": "Compute expected signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute expected signature": {
+      "main": [
+        [
+          {
+            "node": "Check signature and age",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check signature and age": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Compose message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (401)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose message": {
+      "main": [
+        [
+          {
+            "node": "Send notification (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification (mock)": {
+      "main": [
+        [
+          {
+            "node": "Accept (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "LendLoopErrors01"
+  },
+  "pinData": {},
+  "tags": []
+}

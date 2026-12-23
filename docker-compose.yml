@@ -1,0 +1,31 @@
+# Self-hosted n8n for LendLoop's automations.
+#   cp n8n/.env.example n8n/.env   (then fill in N8N_ENCRYPTION_KEY)
+#   docker compose up -d
+# The editor is then at http://localhost:5678 (bound to localhost only).
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.49.9
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    env_file: ./n8n/.env
+    environment:
+      GENERIC_TIMEZONE: UTC
+      TZ: UTC
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      # Keep $env out of expressions and Code nodes (the default, made explicit).
+      # Secrets live in n8n credentials instead.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # Execution logs hold names and emails, so keep them for 7 days only.
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+    extra_hosts:
+      # Lets the workflows reach a Convex backend running on this machine.
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  n8n_data:
