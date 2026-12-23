@@ -78,12 +78,14 @@ async function loadForTransition(
   return loan;
 }
 
-async function toView(ctx: QueryCtx, loan: Doc<"loans">) {
+async function toView(ctx: QueryCtx, loan: Doc<"loans">, viewer: Doc<"users">) {
   const [tool, owner, borrower, events] = await Promise.all([
     ctx.db.get("tools", loan.toolId),
     ctx.db.get("users", loan.ownerId),
     ctx.db.get("users", loan.borrowerId),
-    recentEventsForLoan(ctx, loan._id),
+    recentEventsForLoan(ctx, loan._id, {
+      includeDetail: viewer.role === "admin",
+    }),
   ]);
   return {
     _id: loan._id,
@@ -227,7 +229,7 @@ export const myRequests = query({
       .withIndex("by_borrower", (q) => q.eq("borrowerId", viewer._id))
       .order("desc")
       .take(50);
-    return await Promise.all(loans.map((loan) => toView(ctx, loan)));
+    return await Promise.all(loans.map((loan) => toView(ctx, loan, viewer)));
   },
 });
 
@@ -241,7 +243,7 @@ export const incoming = query({
       .withIndex("by_owner", (q) => q.eq("ownerId", viewer._id))
       .order("desc")
       .take(50);
-    return await Promise.all(loans.map((loan) => toView(ctx, loan)));
+    return await Promise.all(loans.map((loan) => toView(ctx, loan, viewer)));
   },
 });
 
@@ -249,8 +251,8 @@ export const incoming = query({
 export const listForAdmin = query({
   args: {},
   handler: async (ctx) => {
-    await requireAdmin(ctx);
+    const viewer = await requireAdmin(ctx);
     const loans = await ctx.db.query("loans").order("desc").take(100);
-    return await Promise.all(loans.map((loan) => toView(ctx, loan)));
+    return await Promise.all(loans.map((loan) => toView(ctx, loan, viewer)));
   },
 });

@@ -1,5 +1,10 @@
 import { ConvexError, v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
 import { getViewer, requireAdmin } from "./lib/auth";
 import { vRole } from "./lib/constants";
 
@@ -7,6 +12,10 @@ import { vRole } from "./lib/constants";
  * Called by the client right after sign-in. Creates the user row on first
  * visit and keeps name/email in sync with Clerk. New users always get the
  * "user" role; nothing the client sends can change that.
+ *
+ * The email is stored only if the token's `email_verified` claim is true
+ * (Clerk's Convex integration includes it). An unverified address could
+ * belong to someone else, so we never send notifications to it.
  */
 export const ensureViewer = mutation({
   args: {},
@@ -16,7 +25,10 @@ export const ensureViewer = mutation({
 
     const name =
       identity.name ?? identity.givenName ?? identity.nickname ?? "Neighbor";
-    const email = (identity.email ?? "").toLowerCase();
+    const email =
+      identity.emailVerified === true && identity.email
+        ? identity.email.toLowerCase()
+        : undefined;
 
     const existing = await getViewer(ctx);
     if (existing !== null) {
@@ -78,23 +90,44 @@ export const setTrustedLender = mutation({
 });
 
 /**
- * Internal only: not callable from the browser. Run it from a terminal that
- * has deploy access:
- *   npx convex run users:setRole '{"email":"you@example.com","role":"admin"}'
+ * Internal only (not callable from the browser): find a user's id by their
+ * verified email, to use with setRole. Refuses unless exactly one matches.
+ *   npx convex run users:findByEmail '{"email":"you@example.com"}'
  */
-export const setRole = internalMutation({
-  args: { email: v.string(), role: vRole },
-  handler: async (ctx, { email, role }) => {
+export const findByEmail = internalQuery({
+  args: { email: v.string() },
+  handler: async (ctx, { email }) => {
     const matches = await ctx.db
       .query("users")
       .withIndex("by_email", (q) => q.eq("email", email.toLowerCase()))
       .take(2);
     if (matches.length !== 1) {
       throw new ConvexError(
-        `Expected exactly one user with email ${email}, found ${matches.length}. Sign in once first.`,
+        matches.length === 0
+          ? "No user with that verified email. Sign in once first."
+          : "More than one user has that email. Use their id instead.",
       );
     }
-    await ctx.db.patch("users", matches[0]._id, { role });
-    return { userId: matches[0]._id, role };
+    const [user] = matches;
+    return {
+      userId: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    };
+  },
+});
+
+/**
+ * Internal only: grant or remove the admin role, by user id.
+ *   npx convex run users:setRole '{"userId":"<id>","role":"admin"}'
+ */
+export const setRole = internalMutation({
+  args: { userId: v.id("users"), role: vRole },
+  handler: async (ctx, { userId, role }) => {
+    const user = await ctx.db.get("users", userId);
+    if (user === null) throw new ConvexError("User not found.");
+    await ctx.db.patch("users", userId, { role });
+    return { userId, name: user.name, email: user.email, role };
   },
 });

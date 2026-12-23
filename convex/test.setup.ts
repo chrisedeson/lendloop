@@ -15,7 +15,12 @@ type Backend = ReturnType<typeof newBackend>;
 /** Signs a user in and creates their row, the way the app does on login. */
 export async function signIn(t: Backend, name: string) {
   const email = `${name.toLowerCase()}@example.com`;
-  const as = t.withIdentity({ name, email, tokenIdentifier: `test|${name}` });
+  const as = t.withIdentity({
+    name,
+    email,
+    emailVerified: true,
+    tokenIdentifier: `test|${name}`,
+  });
   const userId = await as.mutation(api.users.ensureViewer, {});
   return { as, userId, email };
 }
@@ -23,7 +28,7 @@ export async function signIn(t: Backend, name: string) {
 export async function signInAdmin(t: Backend, name: string) {
   const user = await signIn(t, name);
   await t.mutation(internal.users.setRole, {
-    email: user.email,
+    userId: user.userId,
     role: "admin",
   });
   return user;

@@ -7,13 +7,13 @@ import { addDays, toIsoDate } from "./lib/dates";
  * workflow has something to do (the UI cannot create a loan in the past).
  * Internal only:
  *   npx convex run seed:demo
- *   npx convex run seed:demo '{"borrowerEmail":"you@example.com"}'
- * With borrowerEmail (an account that has signed in once), you become the
- * borrower of the overdue loan, so it shows under "My requests".
+ *   npx convex run seed:demo '{"borrowerId":"<your user id>"}'
+ * With borrowerId (from users:findByEmail), you become the borrower of the
+ * overdue loan, so it shows under "My requests".
  */
 export const demo = internalMutation({
-  args: { borrowerEmail: v.optional(v.string()) },
-  handler: async (ctx, { borrowerEmail }) => {
+  args: { borrowerId: v.optional(v.id("users")) },
+  handler: async (ctx, { borrowerId }) => {
     const existing = await ctx.db
       .query("users")
       .withIndex("by_token", (q) => q.eq("tokenIdentifier", "seed|ada"))
@@ -36,16 +36,11 @@ export const demo = internalMutation({
     });
 
     let borrower = ben;
-    if (borrowerEmail) {
-      const you = await ctx.db
-        .query("users")
-        .withIndex("by_email", (q) =>
-          q.eq("email", borrowerEmail.toLowerCase()),
-        )
-        .unique();
-      if (you === null)
-        throw new ConvexError("Sign in once with that email first.");
-      borrower = you._id;
+    if (borrowerId) {
+      if ((await ctx.db.get("users", borrowerId)) === null) {
+        throw new ConvexError("No user with that id.");
+      }
+      borrower = borrowerId;
     }
 
     const tool = (

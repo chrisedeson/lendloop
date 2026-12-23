@@ -50,6 +50,21 @@ export const buildPayload = internalQuery({
   },
 });
 
+/**
+ * Turns whatever went wrong into one of a few fixed strings. Raw error
+ * messages can carry internal hostnames or response text, so they are
+ * neither logged nor stored.
+ */
+export function describeFailure(error: unknown): string {
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  ) {
+    return "n8n timed out";
+  }
+  return "n8n unreachable";
+}
+
 export const deliver = internalAction({
   args: {
     loanId: v.id("loans"),
@@ -76,12 +91,22 @@ export const deliver = internalAction({
       notify: args.notify,
     });
     if (payload === null) return;
+    if (!payload.recipient.email) {
+      await ctx.runMutation(internal.automation.record, {
+        kind: "notification_skipped",
+        idempotencyKey,
+        loanId: args.loanId,
+        detail: `The ${args.notify} has no verified email address`,
+      });
+      return;
+    }
 
-    // Signed fresh on every attempt, so a retry never carries a stale timestamp.
+    // Signed fresh on every attempt, so a retry never carries a stale
+    // timestamp. Method and path are signed too (see lib/hmac.ts).
     const body = JSON.stringify(payload);
     const { timestamp, signature } = await signRequest(
       env.CONVEX_TO_N8N_SECRET,
-      body,
+      { method: "POST", path: new URL(url).pathname, rawBody: body },
     );
 
     let problem: string;
@@ -105,9 +130,9 @@ export const deliver = internalAction({
         });
         return;
       }
-      problem = `n8n answered HTTP ${response.status}`;
+      problem = `n8n returned HTTP ${response.status}`;
     } catch (error) {
-      problem = error instanceof Error ? error.message : String(error);
+      problem = describeFailure(error);
     }
 
     if (args.attempt < MAX_ATTEMPTS) {

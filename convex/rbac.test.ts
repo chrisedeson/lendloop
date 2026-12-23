@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { api } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 import { day, drill, newBackend, signIn, signInAdmin } from "./test.setup";
 
 // Scheduled notifications stay queued under fake timers, so they never run
@@ -101,6 +101,56 @@ describe("admin role", () => {
     await expect(bob.as.query(api.users.listForAdmin, {})).rejects.toThrow(
       /Admins only/,
     );
+  });
+
+  test("roles are set by user id; email lookup refuses unclear matches", async () => {
+    const t = newBackend();
+    const bob = await signIn(t, "Bob");
+
+    const found = await t.query(internal.users.findByEmail, {
+      email: "BOB@example.com",
+    });
+    expect(found).toMatchObject({ userId: bob.userId, name: "Bob" });
+    await t.mutation(internal.users.setRole, {
+      userId: found.userId,
+      role: "admin",
+    });
+    expect(await bob.as.query(api.users.viewer, {})).toMatchObject({
+      role: "admin",
+    });
+
+    await expect(
+      t.query(internal.users.findByEmail, { email: "nobody@example.com" }),
+    ).rejects.toThrow(/No user/);
+    // Two rows with one email (e.g. two Clerk accounts): refuse, don't guess.
+    await t.run((ctx) =>
+      ctx.db.insert("users", {
+        tokenIdentifier: "test|Bob2",
+        name: "Bob 2",
+        email: "bob@example.com",
+        role: "user",
+        trustedLender: false,
+      }),
+    );
+    await expect(
+      t.query(internal.users.findByEmail, { email: "bob@example.com" }),
+    ).rejects.toThrow(/More than one/);
+  });
+
+  test("unverified email addresses are not stored", async () => {
+    const t = newBackend();
+    const uma = t.withIdentity({
+      name: "Uma",
+      email: "uma@example.com",
+      emailVerified: false,
+      tokenIdentifier: "test|Uma",
+    });
+    const userId = await uma.mutation(api.users.ensureViewer, {});
+    const row = await t.run((ctx) => ctx.db.get("users", userId));
+    expect(row?.email).toBeUndefined();
+    await expect(
+      t.query(internal.users.findByEmail, { email: "uma@example.com" }),
+    ).rejects.toThrow(/No user/);
   });
 
   test("new users always start with the user role", async () => {

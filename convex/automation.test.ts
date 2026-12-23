@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
+import { OVERDUE_BATCH_SIZE } from "./automation";
 import { MAX_ATTEMPTS } from "./notifications";
 import {
   SIGNATURE_HEADER,
@@ -8,7 +9,7 @@ import {
   signRequest,
   verifyRequest,
 } from "./lib/hmac";
-import { day, drill, newBackend, signIn } from "./test.setup";
+import { day, drill, newBackend, signIn, signInAdmin } from "./test.setup";
 
 const N8N_SECRET = "test-n8n-to-convex-secret"; // matches vitest.config.ts
 const CONVEX_SECRET = "test-convex-to-n8n-secret";
@@ -22,12 +23,18 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** Request options signed the way the n8n workflows sign them. */
 async function signedInit(
   method: "GET" | "POST",
+  path: string,
   body = "",
   secret = N8N_SECRET,
 ) {
-  const { timestamp, signature } = await signRequest(secret, body);
+  const { timestamp, signature } = await signRequest(secret, {
+    method,
+    path,
+    rawBody: body,
+  });
   return {
     method,
     headers: {
@@ -39,8 +46,16 @@ async function signedInit(
   };
 }
 
-/** An approved loan that ended two days ago (the UI can't create one). */
-async function seedOverdueLoan(t: ReturnType<typeof newBackend>) {
+const OVERDUE = "/n8n/overdue-loans";
+const REMINDERS = "/n8n/reminders";
+const FAILURES = "/n8n/workflow-failures";
+
+/** Approved loans that ended two days ago (the UI can't create those). */
+async function seedOverdueLoans(
+  t: ReturnType<typeof newBackend>,
+  count = 1,
+  lastRemindedOn?: string,
+) {
   const alice = await signIn(t, "Alice");
   const bob = await signIn(t, "Bob");
   return await t.run(async (ctx) => {
@@ -49,36 +64,52 @@ async function seedOverdueLoan(t: ReturnType<typeof newBackend>) {
       ownerId: alice.userId,
       status: "active",
     });
-    return await ctx.db.insert("loans", {
-      toolId,
-      ownerId: alice.userId,
-      borrowerId: bob.userId,
-      startDate: day(-6),
-      endDate: day(-2),
-      status: "approved",
-    });
+    const ids = [];
+    for (let i = 0; i < count; i++) {
+      ids.push(
+        await ctx.db.insert("loans", {
+          toolId,
+          ownerId: alice.userId,
+          borrowerId: bob.userId,
+          startDate: day(-6),
+          endDate: day(-2),
+          status: "approved",
+          lastRemindedOn,
+        }),
+      );
+    }
+    return ids;
   });
 }
 
 describe("Convex HTTP endpoints for n8n", () => {
   test("unsigned and wrongly signed requests get a 401", async () => {
     const t = newBackend();
-    expect((await t.fetch("/n8n/overdue-loans")).status).toBe(401);
-    const wrongSecret = await signedInit("GET", "", "not-the-secret");
-    expect((await t.fetch("/n8n/overdue-loans", wrongSecret)).status).toBe(401);
+    expect((await t.fetch(OVERDUE)).status).toBe(401);
+    const wrongSecret = await signedInit("GET", OVERDUE, "", "not-the-secret");
+    expect((await t.fetch(OVERDUE, wrongSecret)).status).toBe(401);
+  });
+
+  test("a signature for one endpoint is rejected on another", async () => {
+    const t = newBackend();
+    const body = JSON.stringify({
+      executionId: "1",
+      workflowName: "x",
+      message: "y",
+    });
+    const signedForFailures = await signedInit("POST", FAILURES, body);
+    expect((await t.fetch(REMINDERS, signedForFailures)).status).toBe(401);
   });
 
   test("overdue endpoint returns only the fields the workflow needs", async () => {
     const t = newBackend();
-    const loanId = await seedOverdueLoan(t);
+    const [loanId] = await seedOverdueLoans(t);
 
-    const response = await t.fetch(
-      "/n8n/overdue-loans",
-      await signedInit("GET"),
-    );
+    const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
     expect(response.status).toBe(200);
     const data = await response.json();
     expect(data.asOf).toBe(day(0));
+    expect(data.hasMore).toBe(false);
     expect(data.loans).toEqual([
       {
         loanId,
@@ -91,23 +122,52 @@ describe("Convex HTTP endpoints for n8n", () => {
     ]);
   });
 
+  test("loans already reminded today never crowd out the rest", async () => {
+    const t = newBackend();
+    // More already-reminded loans than one batch holds...
+    await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 5, day(0));
+    // ...and two that still need a reminder.
+    const waiting = await t.run(async (ctx) => {
+      const loans = await ctx.db.query("loans").take(2);
+      for (const loan of loans) {
+        await ctx.db.patch("loans", loan._id, { lastRemindedOn: day(-1) });
+      }
+      return loans.map((loan) => loan._id);
+    });
+
+    const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
+    const data = await response.json();
+    expect(
+      data.loans.map((loan: { loanId: string }) => loan.loanId).sort(),
+    ).toEqual([...waiting].sort());
+  });
+
+  test("returns at most one batch and says when there is more", async () => {
+    const t = newBackend();
+    await seedOverdueLoans(t, OVERDUE_BATCH_SIZE + 1);
+    const response = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
+    const data = await response.json();
+    expect(data.loans).toHaveLength(OVERDUE_BATCH_SIZE);
+    expect(data.hasMore).toBe(true);
+  });
+
   test("reminder write-back is idempotent", async () => {
     const t = newBackend();
-    const loanId = await seedOverdueLoan(t);
+    const [loanId] = await seedOverdueLoans(t);
     const body = JSON.stringify({
       loanId,
       idempotencyKey: `reminder:${loanId}:${day(0)}`,
     });
 
     const first = await t.fetch(
-      "/n8n/reminders",
-      await signedInit("POST", body),
+      REMINDERS,
+      await signedInit("POST", REMINDERS, body),
     );
     expect(await first.json()).toEqual({ ok: true, duplicate: false });
     // n8n retries the same request (e.g. it timed out waiting for our reply).
     const retry = await t.fetch(
-      "/n8n/reminders",
-      await signedInit("POST", body),
+      REMINDERS,
+      await signedInit("POST", REMINDERS, body),
     );
     expect(await retry.json()).toEqual({ ok: true, duplicate: true });
 
@@ -118,20 +178,20 @@ describe("Convex HTTP endpoints for n8n", () => {
     expect(events[0]).toMatchObject({ kind: "reminder_sent", loanId });
 
     // Already reminded today, so a re-run of the workflow skips this loan.
-    const again = await t.fetch("/n8n/overdue-loans", await signedInit("GET"));
+    const again = await t.fetch(OVERDUE, await signedInit("GET", OVERDUE));
     expect((await again.json()).loans).toEqual([]);
   });
 
   test("write-back rejects keys that don't belong to the loan", async () => {
     const t = newBackend();
-    const loanId = await seedOverdueLoan(t);
+    const [loanId] = await seedOverdueLoans(t);
     const body = JSON.stringify({
       loanId,
       idempotencyKey: `reminder:someOtherLoan:${day(0)}`,
     });
     const response = await t.fetch(
-      "/n8n/reminders",
-      await signedInit("POST", body),
+      REMINDERS,
+      await signedInit("POST", REMINDERS, body),
     );
     expect(response.status).toBe(400);
   });
@@ -144,8 +204,8 @@ describe("Convex HTTP endpoints for n8n", () => {
       nodeName: "Fetch overdue loans",
       message: "connect ECONNREFUSED",
     });
-    await t.fetch("/n8n/workflow-failures", await signedInit("POST", body));
-    await t.fetch("/n8n/workflow-failures", await signedInit("POST", body));
+    await t.fetch(FAILURES, await signedInit("POST", FAILURES, body));
+    await t.fetch(FAILURES, await signedInit("POST", FAILURES, body));
     const events = await t.run((ctx) =>
       ctx.db.query("automationEvents").collect(),
     );
@@ -187,6 +247,8 @@ describe("request notifications to n8n", () => {
     await expect(
       verifyRequest({
         secret: CONVEX_SECRET,
+        method: "POST",
+        path: "/webhook/lendloop",
         rawBody,
         timestamp: headers[TIMESTAMP_HEADER],
         signature: headers[SIGNATURE_HEADER],
@@ -218,20 +280,56 @@ describe("request notifications to n8n", () => {
     ]);
   });
 
-  test("retries with backoff, then records a visible failure", async () => {
+  test("retries with backoff, then records a failure only admins can read", async () => {
     vi.stubEnv("N8N_NOTIFY_WEBHOOK_URL", "https://n8n.test/webhook/lendloop");
     const fetchMock = vi.fn(async () => new Response("down", { status: 503 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const t = newBackend();
     const { bob } = await requestADrill(t);
+    const admin = await signInAdmin(t, "Admin");
     await t.finishAllScheduledFunctions(vi.runAllTimers);
 
     expect(fetchMock).toHaveBeenCalledTimes(MAX_ATTEMPTS);
+    // The borrower sees that it failed, not why.
     const [card] = await bob.as.query(api.loans.myRequests, {});
     expect(card.events).toHaveLength(1);
     expect(card.events[0].kind).toBe("notification_failed");
-    expect(card.events[0].detail).toContain("HTTP 503");
+    expect(card.events[0].detail).toBeUndefined();
+    // Admins see a fixed, non-sensitive reason.
+    const [adminCard] = await admin.as.query(api.loans.listForAdmin, {});
+    expect(adminCard.events[0].detail).toBe(
+      `n8n returned HTTP 503 (gave up after ${MAX_ATTEMPTS} attempts)`,
+    );
+  });
+
+  test.each([
+    [
+      new TypeError("getaddrinfo ENOTFOUND n8n.internal.example"),
+      "n8n unreachable",
+    ],
+    [
+      new DOMException("The operation timed out.", "TimeoutError"),
+      "n8n timed out",
+    ],
+  ])("maps raw errors to fixed messages (%s)", async (error, expected) => {
+    vi.stubEnv("N8N_NOTIFY_WEBHOOK_URL", "https://n8n.test/webhook/lendloop");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw error;
+      }),
+    );
+    const t = newBackend();
+    await requestADrill(t);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [event] = await t.run((ctx) =>
+      ctx.db.query("automationEvents").collect(),
+    );
+    expect(event.detail).toBe(
+      `${expected} (gave up after ${MAX_ATTEMPTS} attempts)`,
+    );
+    expect(event.detail).not.toContain("internal.example");
   });
 
   test("without a webhook URL the skip is recorded, not silent", async () => {
@@ -239,6 +337,33 @@ describe("request notifications to n8n", () => {
     const { bob } = await requestADrill(t);
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     const [card] = await bob.as.query(api.loans.myRequests, {});
+    expect(card.events[0].kind).toBe("notification_skipped");
+  });
+
+  test("users without a verified email are not notified", async () => {
+    vi.stubEnv("N8N_NOTIFY_WEBHOOK_URL", "https://n8n.test/webhook/lendloop");
+    const fetchMock = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const t = newBackend();
+    const owner = t.withIdentity({
+      name: "Uma",
+      email: "uma@example.com",
+      emailVerified: false,
+      tokenIdentifier: "test|Uma",
+    });
+    await owner.mutation(api.users.ensureViewer, {});
+    const bob = await signIn(t, "Bob");
+    const toolId = await owner.mutation(api.tools.create, drill);
+    await bob.as.mutation(api.loans.request, {
+      toolId,
+      startDate: day(1),
+      endDate: day(2),
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [card] = await owner.query(api.loans.incoming, {});
     expect(card.events[0].kind).toBe("notification_skipped");
   });
 });

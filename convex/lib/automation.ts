@@ -28,10 +28,15 @@ export async function recordEventOnce(
   return { duplicate: false };
 }
 
-/** The latest few events for a loan, newest first, for the loan cards. */
+/**
+ * The latest few events for a loan, newest first, for the loan cards.
+ * Only admins get the `detail` text; borrowers and lenders see what
+ * happened and when ("Notification failed 2 hours ago"), not why.
+ */
 export async function recentEventsForLoan(
   ctx: QueryCtx,
   loanId: Id<"loans">,
+  { includeDetail }: { includeDetail: boolean },
   limit = 5,
 ) {
   const events = await ctx.db
@@ -42,7 +47,7 @@ export async function recentEventsForLoan(
   return events.map((event) => ({
     _id: event._id,
     kind: event.kind,
-    detail: event.detail,
+    detail: includeDetail ? event.detail : undefined,
     at: event._creationTime,
   }));
 }

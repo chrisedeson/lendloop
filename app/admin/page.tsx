@@ -90,7 +90,10 @@ function Members() {
             className="flex flex-wrap items-center justify-between gap-2 py-2"
           >
             <span className="text-sm">
-              {user.name} <span className="text-stone-500">{user.email}</span>{" "}
+              {user.name}{" "}
+              <span className="text-stone-500">
+                {user.email ?? "no verified email"}
+              </span>{" "}
               {user.role === "admin" && <Badge tone="blue">Admin</Badge>}{" "}
               {user.trustedLender && <Badge tone="green">Trusted Lender</Badge>}
             </span>

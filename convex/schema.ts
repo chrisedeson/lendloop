@@ -14,7 +14,8 @@ export default defineSchema({
   users: defineTable({
     tokenIdentifier: v.string(),
     name: v.string(),
-    email: v.string(),
+    // Only stored when Clerk says the address is verified.
+    email: v.optional(v.string()),
     role: vRole,
     trustedLender: v.boolean(),
   })
@@ -47,6 +48,9 @@ export default defineSchema({
     status: vLoanStatus,
     decidedAt: v.optional(v.number()),
     returnedAt: v.optional(v.number()),
+    // Set by the reminder write-back, so the overdue query can skip loans
+    // that already got today's reminder.
+    lastRemindedOn: v.optional(v.string()),
   })
     .index("by_tool_status", ["toolId", "status"])
     .index("by_borrower", ["borrowerId"])

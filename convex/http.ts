@@ -22,17 +22,18 @@ async function readVerifiedBody(request: Request): Promise<string | Response> {
   if (rawBody.length > MAX_BODY_BYTES) {
     return json(413, { error: "body_too_large" });
   }
+  const path = new URL(request.url).pathname;
   const result = await verifyRequest({
     secret: env.N8N_TO_CONVEX_SECRET,
+    method: request.method,
+    path,
     rawBody,
     timestamp: request.headers.get(TIMESTAMP_HEADER),
     signature: request.headers.get(SIGNATURE_HEADER),
   });
   if (!result.ok) {
     // The reason goes to the Convex logs only, not to the caller.
-    console.warn(
-      `Rejected ${request.method} ${new URL(request.url).pathname}: ${result.reason}`,
-    );
+    console.warn(`Rejected ${request.method} ${path}: ${result.reason}`);
     return json(401, { error: "unauthorized" });
   }
   return rawBody;
@@ -63,12 +64,16 @@ http.route({
   handler: httpAction(async (ctx, request) => {
     const body = await readVerifiedBody(request);
     if (body instanceof Response) return body;
+    // fetch() can't send a GET body, but a raw HTTP client can. Nothing
+    // here reads one, so refuse rather than ignore it.
+    if (body !== "") return json(400, { error: "GET takes no body" });
 
     const asOf = toIsoDate(Date.now());
-    const loans = await ctx.runQuery(internal.automation.overdueLoans, {
-      asOf,
-    });
-    return json(200, { asOf, loans });
+    const { loans, hasMore } = await ctx.runQuery(
+      internal.automation.overdueLoans,
+      { asOf },
+    );
+    return json(200, { asOf, loans, hasMore });
   }),
 });
 

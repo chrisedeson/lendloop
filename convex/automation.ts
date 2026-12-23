@@ -16,40 +16,41 @@ export const record = internalMutation({
   handler: async (ctx, args) => await recordEventOnce(ctx, args),
 });
 
-const reminderKey = (loanId: string, asOf: string) =>
-  `reminder:${loanId}:${asOf}`;
+/** Most loans returned per call; a later run picks up the rest. */
+export const OVERDUE_BATCH_SIZE = 100;
 
 /**
- * Approved loans whose end date is before `asOf`, minus any that already
- * got today's reminder (so re-running the workflow the same day does not
- * remind anyone twice). Returns only what the reminder workflow needs.
+ * Approved loans whose end date is before `asOf` and that have not had a
+ * reminder for `asOf` yet. Returns only what the reminder workflow needs.
+ *
+ * We stream the index instead of taking a fixed number of rows first, so
+ * loans already reminded today are skipped and can never crowd out ones
+ * that still need a reminder.
  */
 export const overdueLoans = internalQuery({
   args: { asOf: v.string() },
   handler: async (ctx, { asOf }) => {
-    const loans = await ctx.db
+    const loans = [];
+    let hasMore = false;
+    const overdue = ctx.db
       .query("loans")
       .withIndex("by_status_endDate", (q) =>
         q.eq("status", "approved").lt("endDate", asOf),
-      )
-      .take(100);
-
-    const result = [];
-    for (const loan of loans) {
-      const alreadyReminded = await ctx.db
-        .query("automationEvents")
-        .withIndex("by_key", (q) =>
-          q.eq("idempotencyKey", reminderKey(loan._id, asOf)),
-        )
-        .first();
-      if (alreadyReminded !== null) continue;
-
+      );
+    for await (const loan of overdue) {
+      if (loan.lastRemindedOn === asOf) continue;
+      if (loans.length === OVERDUE_BATCH_SIZE) {
+        hasMore = true;
+        break;
+      }
       const [tool, borrower] = await Promise.all([
         ctx.db.get("tools", loan.toolId),
         ctx.db.get("users", loan.borrowerId),
       ]);
-      if (tool === null || borrower === null) continue;
-      result.push({
+      // No verified email means nobody to remind; the lender still sees
+      // the "Overdue" badge in the app.
+      if (tool === null || borrower === null || !borrower.email) continue;
+      loans.push({
         loanId: loan._id,
         borrowerName: borrower.name,
         borrowerEmail: borrower.email,
@@ -58,9 +59,11 @@ export const overdueLoans = internalQuery({
         daysOverdue: daysBetween(loan.endDate, asOf),
       });
     }
-    return result;
+    return { loans, hasMore };
   },
 });
+
+const REMINDER_KEY = /^reminder:([^:]+):(\d{4}-\d{2}-\d{2})$/;
 
 /**
  * Write-back from the overdue-reminder workflow. Idempotent on the key n8n
@@ -71,21 +74,28 @@ export const recordReminder = internalMutation({
   args: { loanId: v.string(), idempotencyKey: v.string() },
   handler: async (ctx, { loanId, idempotencyKey }) => {
     const id = ctx.db.normalizeId("loans", loanId);
-    if (id === null || (await ctx.db.get("loans", id)) === null) {
-      return { ok: false as const, error: "unknown_loan" };
-    }
-    if (!/^reminder:[^:]+:\d{4}-\d{2}-\d{2}$/.test(idempotencyKey)) {
+    const loan = id === null ? null : await ctx.db.get("loans", id);
+    if (loan === null) return { ok: false as const, error: "unknown_loan" };
+
+    const match = REMINDER_KEY.exec(idempotencyKey);
+    if (match === null) {
       return { ok: false as const, error: "bad_idempotency_key" };
     }
-    if (!idempotencyKey.startsWith(`reminder:${id}:`)) {
+    const [, keyLoanId, remindedOn] = match;
+    if (keyLoanId !== loan._id) {
       return { ok: false as const, error: "key_does_not_match_loan" };
     }
+
     const { duplicate } = await recordEventOnce(ctx, {
       kind: "reminder_sent",
       idempotencyKey,
-      loanId: id,
+      loanId: loan._id,
       detail: "Overdue reminder sent to the borrower",
     });
+    // Safe to repeat: only ever moves the date forward.
+    if ((loan.lastRemindedOn ?? "") < remindedOn) {
+      await ctx.db.patch("loans", loan._id, { lastRemindedOn: remindedOn });
+    }
     return { ok: true as const, duplicate };
   },
 });
