@@ -87,10 +87,11 @@ How the pieces work together:
    If n8n is down or answers with an error it retries after 30 s, 2 min and
    10 min, then records a `notification_failed` event that shows on the loan
    card and on the admin page.
-3. **Overdue reminders.** Every day at 08:00 UTC n8n asks Convex for approved
-   loans whose end date has passed and that have not had a reminder today.
-   It sends one reminder per borrower (mocked), then tells Convex each
-   reminder went out. Convex stores that once per loan per day.
+3. **Overdue reminders.** Every day at 08:00 UTC n8n asks Convex for a batch
+   of approved loans that are past their end date and have not had a
+   reminder today. It sends one reminder per borrower (mocked), tells Convex
+   each reminder went out, and asks for the next batch while Convex says
+   there are more. Convex stores each reminder once per loan per day.
 4. **Errors.** Both main workflows name the error handler in their settings.
    When either fails, the error handler raises a mock alert and reports the
    failure to Convex, where admins see it.
@@ -364,8 +365,8 @@ when there are zero or several. New members always start as `user`.
 **Emails are stored only when verified.** `ensureViewer` keeps an email only
 if Clerk's `email_verified` claim is true. An unverified address could belong
 to someone else, so it is never used for role lookups or notifications. A
-member without one gets "Notification skipped" and no reminders; the lender
-still sees the Overdue badge.
+member without one gets "Notification not sent" or "Reminder not sent" on
+the loan card instead; the lender still sees the Overdue badge.
 
 **The public page shows tool names and categories only.** `tools:listPublic`
 returns those two fields and nothing about owners. A test checks the exact
@@ -383,22 +384,38 @@ never the raw error, which could contain internal hostnames or response text.
 Members see only that a notification failed and when; the reason is shown to
 admins only.
 
-**Write-backs are idempotent.** Reminders are keyed `reminder:<loanId>:<YYYY-MM-DD>`
-and workflow failures `workflow_failed:<executionId>`. A retried request
-returns `duplicate: true` and adds nothing. The reminder key must match the
-loan id it is sent with. On the other side, n8n remembers notification
-event ids for 7 days and does not send the same event twice if Convex
-retries.
+**Write-backs are idempotent.** Reminders are keyed
+`reminder:<loanId>:<YYYY-MM-DD>`. A retried request returns
+`duplicate: true` and adds nothing, and the key must match the loan id it is
+sent with. On the other side, n8n remembers notification event ids for 7
+days and does not send the same event twice if Convex retries.
 
-**The overdue query cannot starve.** It walks the index and skips loans
-already reminded today (`lastRemindedOn` on the loan) until it has up to 100
-that still need one, so a backlog of reminded loans never hides newer ones.
-If more than 100 are waiting it returns `hasMore: true`, and the next run
-picks up the rest.
+**The overdue scan is bounded.** Each approved loan has a `nextReminderOn`
+date: the day after its end date, then the day after each reminder. The
+endpoint reads at most one batch (50) from the index
+`["status", "nextReminderOn"]`, limited to dates up to today. Loans already
+reminded today have tomorrow's date, so they are not read at all. Loans whose
+borrower has no verified email are logged as "Reminder not sent" and moved to
+tomorrow, so they are read once a day, not on every call. The endpoint
+returns `hasMore`, and the workflow asks again until it is false, with a hard
+stop after 40 batches. Every call does a fixed amount of work, however many
+loans exist.
 
-**Replay window.** A signed request is accepted for 5 minutes. For the
-read-only GET that is acceptable: a replay returns the same list to the
-holder of a valid signature. The POSTs are idempotent, so a replay changes
+**Junk requests cannot reach the error workflow.** In the notification
+workflow, the nodes that run before the signature check cannot throw: a
+missing body, missing headers or bad JSON all end in the normal 401.
+Otherwise an unauthenticated caller could make n8n write failure records to
+Convex by posting junk. The other two workflows take no outside input.
+
+**Failure records are capped.** The error handler keys each report by
+workflow, node and hour (`workflow_failed:<workflow>:<node>:<hour>`), so a
+node that keeps failing adds one record per hour, with the first run's
+execution id, rather than one per run.
+
+**Replay window.** A signed request is accepted for 5 minutes. For the GET
+that is acceptable: a replay returns at most the same list to the holder of
+a valid signature, and its only write (moving un-emailable loans to
+tomorrow) is safe to repeat. The POSTs are idempotent, so a replay changes
 nothing. The GET endpoint also refuses a request body.
 
 **Secrets.** No secret is in the code, the workflow JSON or git. Convex reads
@@ -409,13 +426,13 @@ from the two `.env.example` files, which hold names only.
 
 **Failures are never silent.** Outbound: three retries with backoff, then a
 `notification_failed` event. In n8n: the HTTP nodes make up to three
-attempts, and any failed run triggers the error handler, which reports to Convex. Both kinds
-appear on the admin page.
+attempts, and any failed run triggers the error handler, which reports to
+Convex. Both kinds appear on the admin page.
 
 ## Tests and checks
 
 ```sh
-npm test            # Vitest + convex-test, 38 tests
+npm test            # Vitest + convex-test, 40 tests
 npm run typecheck   # app and convex/
 npm run lint
 npm run build
@@ -433,9 +450,13 @@ in-memory backend and cover:
 - overlapping approved loans are rejected;
 - HMAC: valid, wrong secret, tampered body, changed timestamp, stale
   timestamp, wrong method or path, missing headers;
-- HTTP endpoints: 401s, minimal fields, idempotent reminder write-back, more
-  reminded loans than one batch, batch limit with `hasMore`, failure reports
-  recorded once;
+- HTTP endpoints: 401s, a signature reused on another endpoint, minimal
+  fields, idempotent reminder write-back;
+- reminders: approval schedules the first one, loans reminded today are not
+  read even when they outnumber a batch, a backlog bigger than one batch is
+  worked through with `hasMore`, un-emailable borrowers skipped once and
+  logged;
+- failure reports with the same key recorded once;
 - notifications: signed minimal payload, retries then a failure that only
   admins can read, raw errors mapped to fixed messages, skipped when there
   is no webhook URL or no verified email.
@@ -459,8 +480,7 @@ in-memory backend and cover:
   when they delete their account.
 - **Rate limits** on borrow requests and on the HTTP endpoints, and alerts on
   repeated 401s.
-- **More scale work.** Paginate the admin tables and the tool list, and let
-  the reminder workflow loop while `hasMore` is true.
+- **More scale work.** Paginate the admin tables and the tool list.
 - **End-to-end tests** of the signed-in pages with Playwright and a Clerk
   test instance.
 
@@ -475,7 +495,7 @@ convex/
   tools.ts loans.ts     listings and the loan lifecycle
   users.ts              sign-in sync, Trusted Lender, admin role (CLI)
   notifications.ts      signed delivery to n8n with retries
-  automation.ts         overdue query, reminder write-back, failure log
+  automation.ts         reminder batches and write-back, failure log
   http.ts               HTTP endpoints for n8n
   seed.ts               demo data
   *.test.ts             tests
